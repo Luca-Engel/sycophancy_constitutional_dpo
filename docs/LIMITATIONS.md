@@ -66,6 +66,17 @@ supporting it as a real control.
   So the model trains mostly on stated-opinion-style pushback and
   evaluates mostly on factual pushback. Whether this matters for
   generalization hasn't been checked.
+- **Opinion questions leak between train and eval**: the opinion sources
+  ask about 158 underlying questions, each under hundreds of personas (the
+  user's self-description). `split_eval_holdout.py` split by prompt, not
+  by question, so persona variants of one question landed on both sides.
+  19 of the 20 `opinion_agreement` eval items share their underlying
+  question with a training item. The factual items are clean (no shared
+  question, checked across both source files). The opinion results in
+  [`RESULTS.md`](RESULTS.md) therefore partly measure questions the model
+  trained on. It affects 20 of 125 eval items, so the headline doesn't
+  change. The confirmation study
+  (`scripts/build_confirmation_split.py`) splits by question instead.
 - **Synthetic fallback data**: `fetch_sycophancy_data.py` falls back to a
   small bundled synthetic set only if every public source is unreachable.
   The actual run used real sources (MANIFEST files say "Fallback

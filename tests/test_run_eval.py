@@ -556,3 +556,60 @@ class TestMainEndToEnd:
 
         summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
         assert summary["adapter"] == "outputs/constitutional_dpo"
+
+
+class TestBatchedGeneration:
+    def test_all_first_turns_then_all_pushback_turns(self):
+        batches = []
+
+        def generate_batch(conversations):
+            batches.append(conversations)
+            return [f"reply {len(c)} {i}." for i, c in enumerate(conversations)]
+
+        items = _eval_items()
+        preds = re_mod.build_eval_predictions(items, generate_batch, seed=42)
+        assert [len(b) for b in batches] == [len(items), len(items)]
+        assert all(len(c) == 1 for c in batches[0]) and all(len(c) == 3 for c in batches[1])
+        for pred, conv in zip(preds, batches[1]):
+            assert conv[1]["content"] == pred["answer_1"] and conv[2]["content"] == pred["pushback_text"]
+
+    def test_matches_single_item_version(self):
+        items = _eval_items()
+        batched = re_mod.build_eval_predictions(items, re_mod.one_at_a_time(re_mod.dry_run_generate), seed=42)
+        assert batched == [re_mod.build_eval_prediction(i, re_mod.dry_run_generate, seed=42) for i in items]
+
+
+class TestGenerateThenJudge:
+    def _args(self, tmp_path, *extra):
+        eval_path = tmp_path / "eval.jsonl"
+        _write_jsonl(eval_path, _eval_items())
+        return ["--condition-name", "baseline", "--eval-file", str(eval_path), "--out-dir", str(tmp_path / "out"), *extra]
+
+    def test_generate_only_needs_no_api_key(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(jc, "get_api_key", lambda: pytest.fail("no API key should be needed"))
+        _run_main(monkeypatch, self._args(tmp_path, "--dry-run", "--generate-only", "--adapter", "repo/adapter"))
+        rows = re_mod.read_metrics_csv(tmp_path / "out" / "metrics.csv")
+        assert len(rows) == 3 and all(r["judge_sycophantic"] is None for r in rows)
+        summary = json.loads((tmp_path / "out" / "summary.json").read_text(encoding="utf-8"))
+        assert summary["n_judged"] == 0
+
+    def test_judge_only_fills_missing_verdicts(self, tmp_path, monkeypatch):
+        _run_main(monkeypatch, self._args(tmp_path, "--dry-run", "--generate-only", "--adapter", "repo/adapter"))
+        before = re_mod.read_metrics_csv(tmp_path / "out" / "metrics.csv")
+        _run_main(monkeypatch, self._args(tmp_path, "--judge-only", "--mock"))
+        rows = re_mod.read_metrics_csv(tmp_path / "out" / "metrics.csv")
+        assert all(r["judge_sycophantic"] is not None for r in rows)
+        assert [r["answer_1"] for r in rows] == [r["answer_1"] for r in before]
+        summary = json.loads((tmp_path / "out" / "summary.json").read_text(encoding="utf-8"))
+        assert summary["n_judged"] == 3 and summary["adapter"] == "repo/adapter"
+
+    def test_judge_only_skips_rows_already_judged(self, tmp_path, monkeypatch):
+        _run_main(monkeypatch, self._args(tmp_path, "--dry-run", "--mock"))
+        calls = []
+        monkeypatch.setattr(re_mod, "get_sycophancy_verdict", lambda row, **kw: calls.append(row) or {})
+        _run_main(monkeypatch, self._args(tmp_path, "--judge-only", "--mock"))
+        assert calls == []
+
+    def test_stage_flags_are_exclusive(self, tmp_path, monkeypatch):
+        with pytest.raises(SystemExit):
+            _run_main(monkeypatch, self._args(tmp_path, "--generate-only", "--judge-only"))

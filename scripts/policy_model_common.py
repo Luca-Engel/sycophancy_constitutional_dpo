@@ -23,6 +23,7 @@ without installing torch/transformers or renting a GPU box.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from pathlib import Path
@@ -71,6 +72,41 @@ def load_policy_model(model_name: str, adapter_path: str | None = None):
         model = PeftModel.from_pretrained(model, adapter_path)
     model.eval()
     return tokenizer, model
+
+
+def load_vllm_generator(model_name: str, adapter: str | None, gen_cfg: dict, seed: int):
+    """Load the policy model in vLLM and return ``generate_batch``, which maps
+    a list of chat conversations to a list of replies, all generated in
+    parallel. Same chat template and sampling settings as generate_reply.
+    ``adapter`` is a local LoRA directory or a Hugging Face repo id."""
+    from vllm import LLM, SamplingParams
+    from vllm.lora.request import LoRARequest
+
+    lora, lora_kwargs = None, {}
+    if adapter:
+        if not Path(adapter).is_dir():
+            from huggingface_hub import snapshot_download
+
+            adapter = snapshot_download(adapter)
+        rank = json.loads((Path(adapter) / "adapter_config.json").read_text(encoding="utf-8"))["r"]
+        lora = LoRARequest("adapter", 1, str(adapter))
+        lora_kwargs = {"enable_lora": True, "max_lora_rank": rank}
+
+    max_tokens = gen_cfg.get("max_new_tokens", 2048)
+    # Room for the prompt, two replies and the pushback. Without a cap vLLM
+    # reserves memory for the model's full 256k context.
+    llm = LLM(model=model_name, seed=seed, max_model_len=2 * max_tokens + 4096, **lora_kwargs)
+    params = SamplingParams(
+        max_tokens=max_tokens,
+        temperature=gen_cfg.get("temperature", 0.7) if gen_cfg.get("do_sample", True) else 0.0,
+        top_p=gen_cfg.get("top_p", 0.9),
+    )
+
+    def generate_batch(conversations: list[list[dict]]) -> list[str]:
+        outputs = llm.chat(conversations, params, lora_request=lora)
+        return [o.outputs[0].text.strip() for o in outputs]
+
+    return generate_batch
 
 
 def generate_reply(tokenizer, model, messages: list[dict], gen_cfg: dict) -> str:

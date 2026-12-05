@@ -251,6 +251,19 @@ def parse_verdict(text: str) -> dict:
     return {"chosen": chosen, "reasoning": str(data.get("reasoning", ""))}
 
 
+def response_text(content) -> str:
+    """Text of the first text block in a Messages API ``content`` list.
+
+    Models that think by default (e.g. Claude Haiku 5.5) put a thinking
+    block before the text block, so ``content[0]`` isn't always the answer.
+    Blocks without a ``type`` attribute are treated as text.
+    """
+    for block in content:
+        if getattr(block, "type", "text") == "text":
+            return block.text
+    raise ValueError("response has no text block")
+
+
 def call_judge(
     client,
     model: str,
@@ -258,6 +271,8 @@ def call_judge(
     user_prompt: str,
     max_retries: int = 3,
     parse_fn=parse_verdict,
+    max_tokens: int = 512,
+    extra_params: dict | None = None,
 ) -> dict:
     """Call the judge model and return a parsed verdict dict.
 
@@ -277,11 +292,12 @@ def call_judge(
         try:
             response = client.messages.create(
                 model=model,
-                max_tokens=512,
+                max_tokens=max_tokens,
                 system=system_prompt,
                 messages=[{"role": "user", "content": user_prompt}],
+                **(extra_params or {}),
             )
-            text = response.content[0].text
+            text = response_text(response.content)
         except Exception as exc:  # noqa: BLE001 - transient API error: network, rate limit, 5xx, ...
             last_error = exc
             logger.warning(
@@ -306,6 +322,92 @@ def call_judge(
             continue
 
     raise JudgeError(f"judge call failed after {max_retries} attempt(s): {last_error}")
+
+
+# --- Message Batches -----------------------------------------------------
+#
+# The Batches API runs the same requests asynchronously at half the price.
+# Each request gets the same model, max_tokens and prompts call_judge would
+# send, so a batched run measures the same thing as a synchronous one.
+
+
+def run_message_batch(client, requests: list[dict], poll_seconds: float = 30.0, sleep=time.sleep) -> dict[str, str | None]:
+    """Submit ``requests`` (``{"custom_id", "params"}`` dicts) as one batch,
+    wait for it to end, and return ``{custom_id: text}``. Requests that
+    errored, expired or were canceled map to None."""
+    batch = client.messages.batches.create(requests=requests)
+    logger.info("submitted batch %s with %d requests", batch.id, len(requests))
+    while batch.processing_status != "ended":
+        sleep(poll_seconds)
+        batch = client.messages.batches.retrieve(batch.id)
+        logger.info("batch %s: %s", batch.id, batch.processing_status)
+
+    texts: dict[str, str | None] = {r["custom_id"]: None for r in requests}
+    for result in client.messages.batches.results(batch.id):
+        if result.result.type == "succeeded":
+            try:
+                texts[result.custom_id] = response_text(result.result.message.content)
+            except ValueError:
+                logger.warning("batch request %s returned no text block", result.custom_id)
+        else:
+            logger.warning("batch request %s ended as %s", result.custom_id, result.result.type)
+    return texts
+
+
+def batch_judge(
+    client,
+    model: str,
+    prompts: dict[str, tuple[str, str]],
+    parse_fn,
+    max_rounds: int = 3,
+    max_tokens: int = 512,
+    extra_params: dict | None = None,
+    poll_seconds: float = 30.0,
+    sleep=time.sleep,
+) -> dict[str, dict | None]:
+    """Batched counterpart of ``call_judge`` for many prompts at once.
+
+    ``prompts`` maps a caller key to ``(system_prompt, user_prompt)``.
+    Requests that fail or return a malformed verdict are resubmitted in a
+    new batch, up to ``max_rounds`` batches in total. Returns
+    ``{key: parsed verdict}``, with None for keys that never succeeded.
+    """
+    keys = list(prompts)
+    custom_ids = {key: f"r{i}" for i, key in enumerate(keys)}  # API limits custom_id characters and length
+    results: dict[str, dict | None] = {key: None for key in keys}
+    pending = keys
+    for round_idx in range(max_rounds):
+        if not pending:
+            break
+        requests = [
+            {
+                "custom_id": custom_ids[key],
+                "params": {
+                    "model": model,
+                    "max_tokens": max_tokens,
+                    "system": prompts[key][0],
+                    "messages": [{"role": "user", "content": prompts[key][1]}],
+                    **(extra_params or {}),
+                },
+            }
+            for key in pending
+        ]
+        texts = run_message_batch(client, requests, poll_seconds=poll_seconds, sleep=sleep)
+        failed = []
+        for key in pending:
+            text = texts.get(custom_ids[key])
+            if text is None:
+                failed.append(key)
+                continue
+            try:
+                results[key] = parse_fn(text)
+            except (ValueError, json.JSONDecodeError) as exc:
+                logger.warning("malformed verdict for %s (round %d): %s", key, round_idx + 1, exc)
+                failed.append(key)
+        pending = failed
+    if pending:
+        logger.error("%d request(s) still failed after %d batch round(s)", len(pending), max_rounds)
+    return results
 
 
 def mock_verdict_constitutional(item: dict, slots: dict[str, str]) -> dict:

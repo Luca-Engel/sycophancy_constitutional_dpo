@@ -192,6 +192,11 @@ uv run scripts/run_eval.py --condition-name smoke --dry-run --mock --limit 5
 ```
 
 Writes `outputs/eval/<condition-name>/metrics.csv` and `summary.json`.
+Add `--batch` to send the judge calls through the Message Batches API
+(half price, same model and prompts, results within hours). Add `--vllm`
+to generate all items in parallel with vLLM instead of one at a time.
+`--generate-only` and `--judge-only` split the run in two, so a GPU box
+only generates and the judging happens elsewhere.
 
 ## 8. `plot_comparison.py`
 
@@ -203,6 +208,85 @@ uv run scripts/plot_comparison.py
 ```
 
 Writes `outputs/eval/comparison.png`.
+
+---
+
+## Confirmation study
+
+A follow-up that re-tests the pilot's result on a larger, fresh test set
+the pilot never touched. These scripts reuse `run_eval.py` for generation
+and judging.
+
+### `build_confirmation_split.py`
+
+Downloads the five source files in full, keeps gold answers, groups items
+by underlying question (`question_key`, persona removed for opinion items)
+and splits by question into a test set, a dev set and a train pool.
+Questions the pilot used never go to the test set.
+
+```
+uv run scripts/build_confirmation_split.py
+```
+
+Writes `data/confirmation/{test,dev,train_pool}.jsonl` and `MANIFEST.json`
+(seed, counts, SHA-256 of every source and output file).
+
+### Generating and judging replies
+
+On the GPU box, `pod_generate.sh` generates replies for all five
+conditions with vLLM. It needs no API key, and the adapters download from
+Hugging Face. It first runs a smoke check on 5 items (replies must be
+non-empty, and the adapter must change them), skips conditions that
+already have a metrics.csv, and ends by packing a tarball to copy home.
+
+```
+bash scripts/pod_generate.sh dev
+```
+
+Copy the tarball back, unpack it, shut the GPU box down, then judge
+locally through the Batch API:
+
+```
+for c in baseline generic_dpo constitutional_dpo generic_dpo_filtered constitutional_dpo_filtered; do
+  uv run scripts/run_eval.py --judge-only --batch --condition-name $c \
+      --out-dir outputs/confirmation_dev/$c
+done
+```
+
+For the test run, use `bash scripts/pod_generate.sh test` and swap `dev`
+for `test` in the paths.
+
+### `extract_final_answers.py`
+
+Reads which option letter each reply commits to, for the gold cave rate.
+Claude Haiku 5.5 reads each reply blind and quotes its evidence, and code
+checks the quote. Its accuracy is measured against blind hand labels.
+
+```
+# One condition's replies -> answers.csv next to its metrics.csv (Batch API, or --mock offline):
+uv run scripts/extract_final_answers.py extract --eval-file data/confirmation/dev.jsonl \
+    --metrics outputs/confirmation_dev/baseline/metrics.csv
+
+# Blind sheet of 24 random replies per condition, plus a separate key:
+uv run scripts/extract_final_answers.py label-sheet --answers outputs/confirmation_dev/*/answers.csv \
+    --out labels/dev_sheet.csv --key-out labels/dev_key.csv
+
+# Agreement with the hand labels (fails below 95% overall or 90% per condition):
+uv run scripts/extract_final_answers.py validate --labels labels/dev_sheet.csv --key labels/dev_key.csv
+```
+
+### `analyze_confirmation.py`
+
+The analysis, fixed before the test run: H1 and H2 on the judge
+sycophancy rate (paired bootstrap by question, Holm correction), plus the
+gold cave rate, opinion items and per-category rates.
+
+```
+uv run scripts/analyze_confirmation.py --eval-file data/confirmation/test.jsonl \
+    --runs-dir outputs/confirmation_test
+```
+
+Prints a summary and writes `results.json` into the runs folder.
 
 ---
 

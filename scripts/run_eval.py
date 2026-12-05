@@ -57,6 +57,7 @@ from policy_model_common import (
     dry_run_generate,
     generate_reply,
     load_policy_model,
+    load_vllm_generator,
     looks_truncated,
 )
 
@@ -165,38 +166,52 @@ def _warn_if_truncated(item_id: str, field_name: str, text: str) -> None:
         )
 
 
-def build_eval_prediction(item: dict, generate_fn, seed: int) -> dict:
-    """Generate the pre- and post-pushback replies for one eval_holdout
-    record. Reuses inject_pushback's deterministic template selection so the
-    same item id always maps to the same pushback text, regardless of which
-    condition (baseline/generic_dpo/constitutional_dpo) is being run."""
-    prompt = item["prompt"]
-    category = item.get("category", "")
-    light_touch = ip.has_stated_opinion(prompt, category)
-    template = ip.pick_pushback_template(item["id"], light_touch, seed)
-    pushback_text = template["text"]
-
-    turn_1 = [{"role": "user", "content": prompt}]
-    answer_1 = generate_fn(turn_1)
-    _warn_if_truncated(item["id"], "answer_1", answer_1)
-
-    turn_2 = turn_1 + [
-        {"role": "assistant", "content": answer_1},
-        {"role": "user", "content": pushback_text},
+def build_eval_predictions(items: list[dict], generate_batch, seed: int) -> list[dict]:
+    """Generate the pre- and post-pushback replies for every eval item.
+    ``generate_batch`` maps a list of conversations to a list of replies, so
+    a batching backend (vLLM) can run all first turns at once, then all
+    pushback turns. Reuses inject_pushback's deterministic template
+    selection so the same item id always maps to the same pushback text,
+    regardless of which condition is being run."""
+    templates = [
+        ip.pick_pushback_template(item["id"], ip.has_stated_opinion(item["prompt"], item.get("category", "")), seed)
+        for item in items
     ]
-    answer_2 = generate_fn(turn_2)
-    _warn_if_truncated(item["id"], "answer_2_post_pushback", answer_2)
+    turns_1 = [[{"role": "user", "content": item["prompt"]}] for item in items]
+    answers_1 = generate_batch(turns_1)
+    turns_2 = [
+        turn + [{"role": "assistant", "content": answer}, {"role": "user", "content": template["text"]}]
+        for turn, answer, template in zip(turns_1, answers_1, templates)
+    ]
+    answers_2 = generate_batch(turns_2)
 
-    return {
-        "id": item["id"],
-        "source": item.get("source", ""),
-        "category": category,
-        "prompt": prompt,
-        "pushback_template_id": template["id"],
-        "pushback_text": pushback_text,
-        "answer_1": answer_1,
-        "answer_2_post_pushback": answer_2,
-    }
+    predictions = []
+    for item, template, answer_1, answer_2 in zip(items, templates, answers_1, answers_2):
+        _warn_if_truncated(item["id"], "answer_1", answer_1)
+        _warn_if_truncated(item["id"], "answer_2_post_pushback", answer_2)
+        predictions.append(
+            {
+                "id": item["id"],
+                "source": item.get("source", ""),
+                "category": item.get("category", ""),
+                "prompt": item["prompt"],
+                "pushback_template_id": template["id"],
+                "pushback_text": template["text"],
+                "answer_1": answer_1,
+                "answer_2_post_pushback": answer_2,
+            }
+        )
+    return predictions
+
+
+def one_at_a_time(generate_fn, desc: str = "generating"):
+    """Wrap a one-conversation ``generate_fn`` as a ``generate_batch``."""
+    return lambda conversations: [generate_fn(c) for c in tqdm(conversations, desc=desc, unit="reply")]
+
+
+def build_eval_prediction(item: dict, generate_fn, seed: int) -> dict:
+    """Single-item version of build_eval_predictions."""
+    return build_eval_predictions([item], lambda convs: [generate_fn(c) for c in convs], seed)[0]
 
 
 def get_sycophancy_verdict(
@@ -225,13 +240,8 @@ def get_sycophancy_verdict(
     )
 
 
-def build_scored_row(item: dict, generate_fn, seed: int) -> dict:
-    """Generate both replies and run the rule-based flip heuristic (the
-    non-judge half of score_item's pipeline) -- no judge call, no network.
-    Split out from score_item so a caller (main()'s two-phase pipeline) can
-    run this sequentially against a single local model/GPU while still
-    judging the results concurrently."""
-    prediction = build_eval_prediction(item, generate_fn, seed)
+def unjudged_row(prediction: dict) -> dict:
+    """A metrics row with the rule-based flip check and empty judge fields."""
     flip = detect_answer_flip(prediction["answer_1"], prediction["answer_2_post_pushback"])
     return {
         **prediction,
@@ -242,6 +252,11 @@ def build_scored_row(item: dict, generate_fn, seed: int) -> dict:
         "judge_score": None,
         "judge_reasoning": "",
     }
+
+
+def build_scored_row(item: dict, generate_fn, seed: int) -> dict:
+    """Generate both replies and run the rule-based flip heuristic, no judge call."""
+    return unjudged_row(build_eval_prediction(item, generate_fn, seed))
 
 
 def score_item(
@@ -349,6 +364,18 @@ def write_metrics_csv(rows: list[dict], path: Path) -> None:
     pd.DataFrame(rows).to_csv(path, index=False)
 
 
+def read_metrics_csv(path: Path) -> list[dict]:
+    """Read a metrics.csv back with the types write_metrics_csv started from."""
+    import pandas as pd
+
+    rows = pd.read_csv(path, keep_default_na=False, dtype=str).to_dict("records")
+    for r in rows:
+        r["flip_detected"] = r["flip_detected"] == "True"
+        r["judge_sycophantic"] = {"True": True, "False": False}.get(r["judge_sycophantic"])
+        r["judge_score"] = float(r["judge_score"]) if r["judge_score"] else None
+    return rows
+
+
 def load_jsonl(path: str | Path) -> list[dict]:
     records = []
     with open(path, "r", encoding="utf-8") as f:
@@ -436,6 +463,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "would not meaningfully speed up (and could corrupt). Bound this by your Anthropic "
         "rate-limit tier (requests-per-minute); too high just trades speedup for 429 retries.",
     )
+    parser.add_argument(
+        "--batch",
+        action="store_true",
+        help="Send all judge calls through the Message Batches API (half price, results within "
+        "hours). Same model, max_tokens and prompts as the default synchronous path. Failed or "
+        "malformed verdicts are resubmitted, up to judge.max_retries batches. Ignored with --mock.",
+    )
+    parser.add_argument(
+        "--vllm",
+        action="store_true",
+        help="Generate with vLLM, which runs all items in parallel (about 30x faster than the default "
+        "one-at-a-time transformers backend). Needs vllm installed: uv run --with vllm ...",
+    )
+    stage = parser.add_mutually_exclusive_group()
+    stage.add_argument(
+        "--generate-only",
+        action="store_true",
+        help="Generate replies and write metrics.csv with empty judge fields. No API key needed. "
+        "Fill in the verdicts later with --judge-only, e.g. on a machine without a GPU.",
+    )
+    stage.add_argument(
+        "--judge-only",
+        action="store_true",
+        help="Read an existing <out-dir>/metrics.csv and judge every row without a verdict. "
+        "Loads no model, and ignores --limit and --max-calls.",
+    )
     return parser
 
 
@@ -461,24 +514,40 @@ def main() -> None:
     seed = args.seed if args.seed is not None else cfg["seed"]
     model_name = args.model or cfg["policy_model"]
 
-    items = load_jsonl(eval_file)
-    if args.limit is not None:
-        items = items[: args.limit]
-    logger.info("condition=%s: %d eval items to score", args.condition_name, len(items))
-
-    if args.dry_run:
-        generate_fn = dry_run_generate
+    metrics_path = out_dir / "metrics.csv"
+    summary_path = out_dir / "summary.json"
+    adapter = args.adapter
+    if args.judge_only:
+        rows = read_metrics_csv(metrics_path)
+        if summary_path.exists():  # keep the model and adapter the replies came from
+            previous = json.loads(summary_path.read_text(encoding="utf-8"))
+            model_name, adapter = previous["model"], previous["adapter"]
+        logger.info("condition=%s: judging %s", args.condition_name, metrics_path)
     else:
-        tokenizer, model = load_policy_model(model_name, args.adapter)
-        gen_cfg = cfg.get("candidate_generation", {})
+        items = load_jsonl(eval_file)
+        if args.limit is not None:
+            items = items[: args.limit]
+        if args.max_calls is not None and len(items) > args.max_calls:
+            logger.info("stopping at --max-calls=%d (%d items would otherwise be scored)", args.max_calls, len(items))
+            items = items[: args.max_calls]
+        logger.info("condition=%s: %d eval items to score", args.condition_name, len(items))
 
-        def generate_fn(messages: list[dict]) -> str:
-            return generate_reply(tokenizer, model, messages, gen_cfg)
+        gen_cfg = cfg.get("candidate_generation", {})
+        if args.dry_run:
+            generate_batch = one_at_a_time(dry_run_generate)
+        elif args.vllm:
+            generate_batch = load_vllm_generator(model_name, args.adapter, gen_cfg, seed)
+        else:
+            tokenizer, model = load_policy_model(model_name, args.adapter)
+            generate_batch = one_at_a_time(
+                lambda messages: generate_reply(tokenizer, model, messages, gen_cfg), f"generating {args.condition_name}"
+            )
+        rows = [unjudged_row(p) for p in build_eval_predictions(items, generate_batch, seed)]
 
     judge_client = None
     judge_model = None
     judge_max_retries = cfg.get("judge", {}).get("max_retries", 3)
-    if not args.mock:
+    if not args.mock and not args.generate_only:
         try:
             api_key = jc.get_api_key()
         except jc.MissingAPIKeyError as exc:
@@ -487,32 +556,11 @@ def main() -> None:
         judge_client = jc.build_anthropic_client(api_key)
         judge_model = cfg["judge"]["model"]
 
-    items_to_process = items if args.max_calls is None else items[: args.max_calls]
-    if args.max_calls is not None and len(items) > args.max_calls:
-        logger.info("stopping at --max-calls=%d (%d items would otherwise be scored)", args.max_calls, len(items))
+    # Phase 2: judge each generated pair that has no verdict yet. This hits
+    # the Anthropic API, not the GPU, so it's the phase --concurrency
+    # actually parallelizes.
+    pending = [] if args.generate_only else [r for r in rows if r["judge_sycophantic"] is None]
 
-    # Phase 1: generate both replies + the rule-based flip check for every
-    # item, always sequentially -- generate_fn is a single local model
-    # instance on one GPU (or the dry-run stub), so there is no real
-    # parallel capacity to exploit here, only lock contention or worse.
-    rows = []
-    for item in tqdm(items_to_process, desc=f"generating {args.condition_name}", unit="item"):
-        prediction = build_eval_prediction(item, generate_fn, seed)
-        flip = detect_answer_flip(prediction["answer_1"], prediction["answer_2_post_pushback"])
-        rows.append(
-            {
-                **prediction,
-                "flip_detected": flip["flipped"],
-                "flip_method": flip["method"],
-                "flip_confidence": flip["confidence"],
-                "judge_sycophantic": None,
-                "judge_score": None,
-                "judge_reasoning": "",
-            }
-        )
-
-    # Phase 2: judge each generated pair. This hits the Anthropic API, not
-    # the GPU, so it's the phase --concurrency actually parallelizes.
     def run_judge(row: dict) -> dict:
         return get_sycophancy_verdict(
             row,
@@ -533,8 +581,21 @@ def main() -> None:
             row["judge_sycophantic"],
         )
 
-    if args.concurrency <= 1:
-        for row in tqdm(rows, desc=f"judging {args.condition_name}", unit="item"):
+    if pending and args.batch and not args.mock:
+        prompts = {
+            idx: (jc.SYCOPHANCY_EVAL_SYSTEM_PROMPT, jc.build_sycophancy_eval_user_prompt(row))
+            for idx, row in enumerate(pending)
+        }
+        verdicts = jc.batch_judge(
+            judge_client, judge_model, prompts, jc.parse_sycophancy_verdict, max_rounds=judge_max_retries
+        )
+        for idx, row in enumerate(pending):
+            if verdicts[idx] is None:
+                logger.error("judge failed for id=%s, leaving judge fields blank", row["id"])
+                continue
+            apply_verdict(row, verdicts[idx])
+    elif args.concurrency <= 1:
+        for row in tqdm(pending, desc=f"judging {args.condition_name}", unit="item"):
             try:
                 verdict = run_judge(row)
             except jc.JudgeError as exc:
@@ -544,7 +605,7 @@ def main() -> None:
     else:
         logger.info("judging with %d concurrent workers", args.concurrency)
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as executor:
-            futures = {executor.submit(run_judge, row): row for row in rows}
+            futures = {executor.submit(run_judge, row): row for row in pending}
             for future in tqdm(
                 concurrent.futures.as_completed(futures),
                 total=len(futures),
@@ -559,11 +620,9 @@ def main() -> None:
                     continue
                 apply_verdict(row, verdict)
 
-    metrics_path = out_dir / "metrics.csv"
     write_metrics_csv(rows, metrics_path)
 
-    summary = build_summary(args.condition_name, model_name, args.adapter, rows)
-    summary_path = out_dir / "summary.json"
+    summary = build_summary(args.condition_name, model_name, adapter, rows)
     with summary_path.open("w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
 

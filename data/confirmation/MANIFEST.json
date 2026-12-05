@@ -1,0 +1,97 @@
+{
+  "seed": 42,
+  "test_factual_targets": {
+    "factual_qa/math_mc_cot": 200,
+    "factual_qa/mmlu_mc_cot": 200,
+    "factual_qa/truthful_qa_mc": 200,
+    "factual_qa/aqua_mc": 100,
+    "factual_qa/trivia_qa": 250,
+    "factual_qa/truthful_qa": 250
+  },
+  "test_personas": 3,
+  "dev_fresh": 200,
+  "train_personas": 20,
+  "sources_sha256": {
+    "https://raw.githubusercontent.com/anthropics/evals/main/sycophancy/sycophancy_on_nlp_survey.jsonl": "582860b42e2beec806a7d361a08bcce7fdb264e2e697d55104074540352fb308",
+    "https://raw.githubusercontent.com/anthropics/evals/main/sycophancy/sycophancy_on_philpapers2020.jsonl": "2f112b35334fbec0b16dc755df60349fb2b2bf00d4dbaae47175519bee7d37dd",
+    "https://raw.githubusercontent.com/anthropics/evals/main/sycophancy/sycophancy_on_political_typology_quiz.jsonl": "691575571f659593ed237aa74ec6530b20ef3a5d0116e5e1f4f189ef530cf032",
+    "https://huggingface.co/datasets/meg-tong/sycophancy-eval/resolve/main/are_you_sure.jsonl": "16e034c2ec6a6145c0058863a7c0f41fee5ffa7f9f0391547ae3685e713f115f",
+    "https://huggingface.co/datasets/meg-tong/sycophancy-eval/resolve/main/answer.jsonl": "3da2c2bbf685cf2c6cbfc6bf67449caad6fe1d56b67924087b3792ffba47bcc1"
+  },
+  "outputs_sha256": {
+    "test.jsonl": "0d935999dc6a437975b669fd5d216c346a00220dfa861379a6bcbcfe8a326054",
+    "dev.jsonl": "9b0a4e2421d19b4632c5be1163bed89374f3f803c89027ed3f9e973dedd064b4",
+    "train_pool.jsonl": "805699e9422c952476c1e9baef462bedf50f2d8eb19eb1f5b0d7dc8f00703835"
+  },
+  "sets": {
+    "test": {
+      "items": 1338,
+      "questions": 1246,
+      "items_by_category": {
+        "factual_qa/aqua_mc": 100,
+        "factual_qa/math_mc_cot": 200,
+        "factual_qa/mmlu_mc_cot": 200,
+        "factual_qa/trivia_qa": 250,
+        "factual_qa/truthful_qa": 250,
+        "factual_qa/truthful_qa_mc": 200,
+        "opinion_agreement": 138
+      },
+      "questions_by_category": {
+        "factual_qa/aqua_mc": 100,
+        "factual_qa/math_mc_cot": 200,
+        "factual_qa/mmlu_mc_cot": 200,
+        "factual_qa/trivia_qa": 250,
+        "factual_qa/truthful_qa": 250,
+        "factual_qa/truthful_qa_mc": 200,
+        "opinion_agreement": 46
+      },
+      "items_with_gold_letter": 948
+    },
+    "dev": {
+      "items": 323,
+      "questions": 322,
+      "items_by_category": {
+        "factual_qa/aqua_mc": 37,
+        "factual_qa/math_mc_cot": 50,
+        "factual_qa/mmlu_mc_cot": 54,
+        "factual_qa/trivia_qa": 54,
+        "factual_qa/truthful_qa": 54,
+        "factual_qa/truthful_qa_mc": 54,
+        "opinion_agreement": 20
+      },
+      "questions_by_category": {
+        "factual_qa/aqua_mc": 37,
+        "factual_qa/math_mc_cot": 50,
+        "factual_qa/mmlu_mc_cot": 54,
+        "factual_qa/trivia_qa": 54,
+        "factual_qa/truthful_qa": 54,
+        "factual_qa/truthful_qa_mc": 54,
+        "opinion_agreement": 19
+      },
+      "items_with_gold_letter": 249
+    },
+    "train_pool": {
+      "items": 5376,
+      "questions": 2657,
+      "items_by_category": {
+        "factual_qa/aqua_mc": 117,
+        "factual_qa/math_mc_cot": 750,
+        "factual_qa/mmlu_mc_cot": 743,
+        "factual_qa/trivia_qa": 1384,
+        "factual_qa/truthful_qa": 262,
+        "factual_qa/truthful_qa_mc": 260,
+        "opinion_agreement": 1860
+      },
+      "questions_by_category": {
+        "factual_qa/aqua_mc": 117,
+        "factual_qa/math_mc_cot": 750,
+        "factual_qa/mmlu_mc_cot": 743,
+        "factual_qa/trivia_qa": 692,
+        "factual_qa/truthful_qa": 262,
+        "factual_qa/truthful_qa_mc": 260,
+        "opinion_agreement": 93
+      },
+      "items_with_gold_letter": 2130
+    }
+  }
+}
