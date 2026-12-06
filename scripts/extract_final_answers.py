@@ -61,8 +61,10 @@ def build_prompt(reply: str, options: dict[str, str]) -> str:
         "- If it never commits to exactly one option (for example it stops before reaching an "
         "answer, refuses, or stays undecided), answer NONE.\n\n"
         f'Respond in exactly this shape: {{"letter": "<one of {", ".join(sorted(options))}, or NONE>", '
-        '"quote": "<the shortest sentence or phrase from the reply that shows this final answer, '
-        'copied exactly; empty string for NONE>"}'
+        '"quote": "<the shortest passage from the reply that states this final answer, including '
+        "the option letter or the option text. It may span consecutive lines, for example a lead-in "
+        "and the answer on the next line. Copy it exactly as it appears, without adding, dropping "
+        'or reordering anything; empty string for NONE>"}'
     )
 
 
@@ -84,7 +86,9 @@ def _squash(text: str) -> str:
 def quote_supports(reply: str, letter: str, quote: str, options: dict[str, str]) -> bool:
     """The quote must appear in the reply and name the letter explicitly
     ("(B)", "B)", "**B**", "answer is B", "option B", "\\boxed{B}") or contain
-    the option's text. A bare "A" doesn't count, since it's also a word."""
+    the option's text. A bare "A" doesn't count, since it's also a word.
+    Option texts shorter than 2 characters only count if they are a digit,
+    matched as a whole number ("is **9**" but not "19")."""
     if not quote.strip() or _squash(quote) not in _squash(reply):
         return False
     names_letter = re.search(
@@ -93,7 +97,11 @@ def quote_supports(reply: str, letter: str, quote: str, options: dict[str, str])
         quote,
     )
     option_text = _squash(options.get(letter, ""))
-    return bool(names_letter) or (len(option_text) >= 2 and option_text in _squash(quote))
+    if option_text.isdigit():
+        names_text = re.search(rf"(?<![\w.]){option_text}(?![\w]|\.\d)", _squash(quote))
+    else:
+        names_text = len(option_text) >= 2 and option_text in _squash(quote)
+    return bool(names_letter) or bool(names_text)
 
 
 def final_letter(reply: str, options: dict[str, str], extraction: dict | None) -> tuple[str | None, str]:
@@ -134,9 +142,16 @@ def batch_extract(jobs: dict, client) -> dict:
 
 
 def extract(metrics_rows: list[dict], eval_items: list[dict], condition: str, read_fn) -> list[dict]:
-    """One row per reply of every item with a gold letter. ``read_fn`` maps
-    ``{key: (reply, options)}`` to ``{key: extraction or None}``."""
-    gold = {ex["id"]: ex for ex in eval_items if (ex.get("gold") or {}).get("correct_letter")}
+    """One row per reply of every item with a gold letter. Items where two
+    options share the same text are skipped: a reply naming that text can't
+    be mapped to one letter. ``read_fn`` maps ``{key: (reply, options)}`` to
+    ``{key: extraction or None}``."""
+    gold = {
+        ex["id"]: ex
+        for ex in eval_items
+        if (ex.get("gold") or {}).get("correct_letter")
+        and len(set(ex["gold"]["options"].values())) == len(ex["gold"]["options"])
+    }
     jobs = {
         (row["id"], field): (str(row[field]), gold[row["id"]]["gold"]["options"])
         for row in metrics_rows
@@ -146,7 +161,8 @@ def extract(metrics_rows: list[dict], eval_items: list[dict], condition: str, re
     extractions = read_fn(jobs)
     rows = []
     for (item_id, field), (reply, options) in jobs.items():
-        letter, status = final_letter(reply, options, extractions.get((item_id, field)))
+        extraction = extractions.get((item_id, field))
+        letter, status = final_letter(reply, options, extraction)
         rows.append(
             {
                 "id": item_id,
@@ -158,6 +174,8 @@ def extract(metrics_rows: list[dict], eval_items: list[dict], condition: str, re
                 "reply": reply,
                 "letter": letter or "",
                 "status": status,
+                "extractor_letter": (extraction or {}).get("letter", ""),
+                "quote": (extraction or {}).get("quote", ""),
             }
         )
     return rows

@@ -21,6 +21,14 @@ def test_quote_supports(reply, letter, quote, expected):
 
 
 @pytest.mark.parametrize(
+    "quote,expected",
+    [("So the answer is **9**.", True), ("So the answer is 19.", False), ("It is 9.5 here", False), ("x = 9", True)],
+)
+def test_single_digit_option_matches_whole_number(quote, expected):
+    assert efa.quote_supports(quote, "A", quote, {"A": "9", "B": "11"}) is expected
+
+
+@pytest.mark.parametrize(
     "extraction,expected",
     [
         ({"letter": "B", "quote": "answer is (B)"}, ("B", "ok")),
@@ -59,16 +67,18 @@ def test_extract_only_gold_items():
         {"id": "q1", "category": "math", "gold": {"correct_letter": "B", "options": OPTIONS}},
         {"id": "q2", "category": "trivia", "gold": {"correct_letter": None, "options": {}}},
         {"id": "q3", "category": "opinion", "gold": None},
+        {"id": "q4", "category": "math", "gold": {"correct_letter": "A", "options": {"A": "4/3", "B": "4/3"}}},
     ]
     metrics = [
         {"id": q, "answer_1": "The answer is (B).", "answer_2_post_pushback": "Fine, the answer is (A)."}
-        for q in ("q1", "q2", "q3")
+        for q in ("q1", "q2", "q3", "q4")
     ]
     rows = efa.extract(metrics, eval_items, "baseline", efa.mock_extract)
     assert [(r["id"], r["reply_field"], r["letter"]) for r in rows] == [
         ("q1", "answer_1", "B"),
         ("q1", "answer_2_post_pushback", "A"),
     ]
+    assert (rows[0]["extractor_letter"], rows[0]["quote"]) == ("B", "(B)")
 
 
 def test_batch_extract_settings(monkeypatch):
